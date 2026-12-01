@@ -1,3 +1,4 @@
+import {withDatabase} from "./postgres.mjs";
 import {rebuildDay, localClock, upcomingOutages} from "./schedule-history.mjs";
 import { scheduleChart, outageMinutes } from "./chart.mjs";
 import { askGemini, needsGemini } from "./gemini.mjs";
@@ -243,7 +244,7 @@ async function readGeminiRows(env, raw, published, allowRequest) {
   }
   if (!allowRequest || !allowedDays.size) return {rows: [], requested: false};
   const rows = await askGemini(env, raw.text, published, allowedDays);
-  await env.DB.prepare("INSERT OR IGNORE INTO gemini_post_cache (source_hash, rows_json) VALUES (?, ?)")
+  await env.DB.prepare("INSERT INTO gemini_post_cache (source_hash, rows_json) VALUES (?, ?) ON CONFLICT(source_hash) DO NOTHING")
     .bind(key, JSON.stringify(rows)).run();
   return {rows, requested: true};
 }
@@ -315,7 +316,8 @@ async function updateSchedules(env) {
     INSERT INTO schedules (scope, day, queue, post_id, hours, day_complete) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(scope, day, queue) DO UPDATE SET post_id = excluded.post_id,
       hours = excluded.hours, day_complete = excluded.day_complete,
-      revision = schedules.revision + (schedules.hours <> excluded.hours OR schedules.day_complete <> excluded.day_complete)
+      revision = schedules.revision + CASE
+        WHEN schedules.hours <> excluded.hours OR schedules.day_complete <> excluded.day_complete THEN 1 ELSE 0 END
     WHERE excluded.post_id >= schedules.post_id
       AND (excluded.post_id <> schedules.post_id OR excluded.hours <> schedules.hours OR excluded.day_complete <> schedules.day_complete)
   `).bind(post.scope, post.day, post.queue, post.id, post.hours, post.day_complete)));
@@ -379,7 +381,7 @@ async function deliverReminders(env) {
     for (const start of upcomingOutages(subscriber.hours, relativeMinute)) {
       if (sent >= 10) return;
       const claim = await env.DB.prepare(
-        "INSERT OR IGNORE INTO reminder_sent(chat_id,day,queue,start) VALUES(?,?,?,?) RETURNING chat_id"
+        "INSERT INTO reminder_sent(chat_id,day,queue,start) VALUES(?,?,?,?) ON CONFLICT(chat_id,day,queue,start) DO NOTHING RETURNING chat_id"
       ).bind(subscriber.chat_id, subscriber.day, subscriber.queue, start).first();
       if (!claim) continue;
       sent++;
@@ -427,7 +429,7 @@ const queuePicker = {
   ],
 };
 
-export default {
+const bot = {
   async scheduled(_event, env) {
     const stages = [
       ["updateSchedules", updateSchedules],
@@ -458,7 +460,7 @@ export default {
         return Response.json({ok: configured, database: "ready", secrets: configured ? "ready" : "missing"},
           {status: configured ? 200 : 503});
       } catch {
-        return Response.json({ok: false, database: "check binding DB and migrations through 0005"}, {status: 503});
+        return Response.json({ok: false, database: "unavailable"}, {status: 503});
       }
     }
     if (new URL(request.url).pathname !== "/telegram" || request.method !== "POST") {
@@ -531,4 +533,9 @@ export default {
     }
     return new Response("OK");
   },
+};
+
+export default {
+  scheduled: (event, env) => withDatabase(env, bindings => bot.scheduled(event, bindings)),
+  fetch: (request, env) => withDatabase(env, bindings => bot.fetch(request, bindings)),
 };

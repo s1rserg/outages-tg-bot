@@ -2,7 +2,32 @@
 
 Telegram-бот перевіряє публічну стрічку кожні 5 хвилин. Бот відстежує уманський графік для підчерги кожного підписника. Бот перечитує видимі дописи, включно з редагуваннями, які вже відображає Telegram. Якщо тимчасовий графік опубліковано без дати, сповіщення також буде без дати.
 
-## Деплой на Cloudflare Workers Free
+## Перенесення з D1 на Supabase
+
+Для перенесення потрібні Node.js 24, доступ до Cloudflare та окремий проєкт Supabase. Команди можна виконати в браузерному терміналі GitHub Codespaces. У поточному Worker збережіть URI **Transaction pooler** як секрет `DATABASE_URL`. Для одноразового імпорту цей URI також потрібно передати скрипту через змінну середовища.
+
+1. Під час перенесення призупиніть cron старого Worker та обробку Telegram-команд, щоб підписки та черги доставки не змінювалися після експорту. У разі тимчасового видалення вебхука не вмикайте `drop_pending_updates`.
+2. У терміналі виконайте команди нижче. Якщо експорт поверне помилку добової квоти D1, повторіть після 00:00 UTC. Скрипт створює схему в порожній базі, копіює всі вісім таблиць і додає тригери розсилки після імпорту.
+
+```bash
+npm ci
+npx wrangler login
+npx wrangler d1 export outages-tg-bot --remote --output /tmp/outages-d1.sql
+read -rsp 'Supabase transaction pooler URI: ' OUTAGES_DATABASE_URL
+printf '\n'
+DATABASE_URL="$OUTAGES_DATABASE_URL" node scripts/import-d1.mjs /tmp/outages-d1.sql
+unset OUTAGES_DATABASE_URL
+```
+
+3. Перевірте кількість імпортованих рядків, потім виконайте `npx wrangler deploy` для того самого Worker. Деплой відновить п’ятихвилинний cron. Якщо вебхук був тимчасово видалений, зареєструйте його за інструкцією нижче.
+4. Відкрийте `/health` і перевірте `/today` та `/queue` в Telegram. Залиште D1 і файл експорту до завершення перевірки.
+
+Для нового бота без даних D1 виконайте `postgres/schema.sql`, потім `postgres/triggers.sql` у SQL Editor Supabase перед першим деплоєм.
+
+## Попередній деплой на Cloudflare Workers з D1
+
+Цей розділ описує попередню версію з D1. Реєстрація вебхука та секрети Telegram нижче також потрібні для версії з Postgres.
+
 
 1. Створіть бота через @BotFather. Виконайте `npx wrangler login`.
 2. Виконайте `npx wrangler d1 create outages-tg-bot`. Запишіть отриманий `database_id` у `wrangler.toml`.

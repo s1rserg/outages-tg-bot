@@ -1,0 +1,11 @@
+{
+  "name": "outages-tg-bot",
+  "scripts": {
+    "test": "node --test"
+  },
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "postgres": "^3.4.10"
+  }
+}
