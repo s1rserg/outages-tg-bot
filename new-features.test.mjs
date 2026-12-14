@@ -143,7 +143,7 @@ test("only today's revisions get hatching, using the Kyiv date and clock", () =>
   assert.equal(elapsedMinutes({...update, day: "2026-11-19"}, now), 0);
 });
 
-test("hatching covers past hours on both kinds of sectors and leaves the future unchanged", async () => {
+test("elapsed dimming covers past hours on both kinds of blocks and leaves the future unchanged", async () => {
   async function pixels(elapsed) {
     const png = new Uint8Array(await (await scheduleChart(schedule, elapsed)).arrayBuffer());
     const view = new DataView(png.buffer);
@@ -157,13 +157,15 @@ test("hatching covers past hours on both kinds of sectors and leaves the future 
     assert.fail("Missing PNG data");
   }
   const plain = await pixels(0);
-  const hatched = await pixels(450);
-  for (const minute of [125, 415, 449, 451, 490, 800]) {
-    const angle = minute * Math.PI / 720;
-    const x = Math.floor(240 + 160 * Math.sin(angle));
-    const y = Math.floor(240 - 160 * Math.cos(angle));
+  const dimmed = await pixels(450);
+  for (const minute of [125, 415, 445, 455, 490, 800]) {
+    const hour = Math.floor(minute / 60);
+    const r = Math.floor(hour / 6);
+    const c = hour % 6;
+    const x = 80 + c * 65 + (minute % 60);
+    const y = 58 + r * 80 + 12;
     const i = y * 481 + 1 + x;
-    assert.equal(plain[i] !== hatched[i], minute < 450, String(minute));
+    assert.equal(plain[i] !== dimmed[i], minute < 450, String(minute));
   }
 });
 

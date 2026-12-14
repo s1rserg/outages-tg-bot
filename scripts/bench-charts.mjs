@@ -1,15 +1,12 @@
-// Run each first render in a separate process. Measure CPU before awaiting the
-// PNG so the asynchronous compression in the original renderer is included.
+// Benchmark cold and warm CPU usage for the 4x6 block schedule chart renderer.
 import {execFileSync} from "node:child_process";
 import {fileURLToPath} from "node:url";
-import {scheduleChart as reference} from "./reference-chart.mjs";
 import {scheduleChart} from "../chart.mjs";
 
-const sample = {day: "2026-12-13", queue: "2.2", hours: "02:00–04:00, 08:00–10:00, 13:00–16:00, 19:00–22:00"};
+const sample = {day: "2026-12-14", queue: "2.2", hours: "00:00–02:00, 05:30–08:00, 10:00–12:30, 14:00–16:30, 18:00–20:00, 22:00–23:30"};
 const variants = {
-  "original 480": reference,
-  "optimized 480": scheduleChart,
-  "optimized 960": (row, elapsed) => scheduleChart(row, elapsed, 960),
+  "blocks 480": (row, elapsed) => scheduleChart(row, elapsed, 480),
+  "blocks 960": (row, elapsed) => scheduleChart(row, elapsed, 960),
 };
 
 async function measure(render, elapsed, index) {
@@ -32,11 +29,11 @@ if (process.argv[2]) {
   for (const [name, render] of Object.entries(variants)) {
     const cold = Array.from({length: 11}, () => JSON.parse(execFileSync(process.execPath,
       [fileURLToPath(import.meta.url), name], {encoding: "utf8"})));
-    for (const kind of ["first update", "new", "update"]) {
-      const results = kind === "first update" ? cold : [];
+    for (const kind of ["cold update", "warm new", "warm update"]) {
+      const results = kind === "cold update" ? cold : [];
       if (!results.length) {
         for (let i = 0; i < 110; i++) {
-          const result = await measure(render, kind === "new" ? 0 : 860 + i, i);
+          const result = await measure(render, kind === "warm new" ? 0 : 860 + i, i);
           if (i >= 10) results.push(result);
         }
       }

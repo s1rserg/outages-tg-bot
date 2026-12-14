@@ -3,6 +3,9 @@ main = "postgres-worker.mjs"
 compatibility_date = "2026-11-17"
 compatibility_flags = ["nodejs_compat"]
 
+[vars]
+CHART_SIZE = "960"
+
 [triggers]
 crons = ["* * * * *"]
 
