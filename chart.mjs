@@ -2,18 +2,18 @@ import {crc32, deflateSync} from "node:zlib";
 import standard from "./chart-font.mjs";
 import high from "./chart-font-960.mjs";
 
-const PAPER = [248, 249, 251];
-const ON = [245, 197, 66];
-const OFF = [224, 82, 67];
-const PAST_ON = [246, 231, 176];
-const PAST_OFF = [229, 180, 174];
+const PAPER = [255, 250, 241];
+const ON = [189, 222, 208];
+const OFF = [219, 67, 44];
+const PAST_ON = [224, 239, 232];
+const PAST_OFF = [235, 178, 168];
 const WHITE = [255, 255, 255];
 const SEP = [203, 213, 225];
-const INK = [17, 24, 39];
-const MUTED = [107, 114, 128];
-const BROWN = [66, 32, 6];
-const PAST_BROWN = [140, 114, 56];
-const PAST_RED_INK = [150, 71, 64];
+const INK = [24, 48, 40];
+const MUTED = [75, 85, 99];
+const ON_INK = [24, 58, 45];
+const PAST_ON_INK = [116, 146, 134];
+const PAST_RED_INK = [152, 72, 62];
 
 const IDX_ON = 1;
 const IDX_OFF = 2;
@@ -30,6 +30,7 @@ const RAMP_OFF = 32;
 const RAMP_PAST_ON = 40;
 const RAMP_PAST_OFF = 48;
 const RAMP_WHITE = 56;
+const RAMP_RED_PAPER = 64;
 
 const CELL_RAMPS = new Uint8Array([
   RAMP_INK, RAMP_ON, RAMP_OFF, RAMP_PAST_ON, RAMP_PAST_OFF, RAMP_WHITE, RAMP_INK, RAMP_INK,
@@ -39,11 +40,12 @@ const palette = [...PAPER, ...ON, ...OFF, ...PAST_ON, ...PAST_OFF, ...WHITE, ...
 for (const [fg, bg] of [
   [INK, PAPER],
   [MUTED, PAPER],
-  [BROWN, ON],
+  [ON_INK, ON],
   [WHITE, OFF],
-  [PAST_BROWN, PAST_ON],
+  [PAST_ON_INK, PAST_ON],
   [PAST_RED_INK, PAST_OFF],
   [INK, WHITE],
+  [OFF, PAPER],
 ]) {
   for (let alpha = 1; alpha <= 8; alpha++) {
     palette.push(
@@ -84,6 +86,10 @@ function layoutText(fonts, text, size, spacing, zoom) {
   for (let i = 0; i < text.length; i++) {
     if (i) width += spacing * zoom;
     const ch = text[i];
+    if (ch === " ") {
+      width += 4 * zoom;
+      continue;
+    }
     const [offset, rows] = font[ch];
     const w = rows[0].length;
     const advance = ch >= "0" && ch <= "9" && digitWidth ? digitWidth : w;
@@ -155,8 +161,8 @@ function loadTemplate(size) {
 
   for (let i = 0; i < ROWS.length; i++) {
     const y = 58 + i * 80;
-    paintText(pixels, stride, zoom, ROWS[i].label, 15, 1, 16, y + 32, "left", RAMP_INK);
-    paintText(pixels, stride, zoom, ROWS[i].range, 11, 1, 16, y + 50, "left", RAMP_MUTED);
+    paintText(pixels, stride, zoom, ROWS[i].label, 17, 0.5, 14, y + 32, "left", RAMP_INK);
+    paintText(pixels, stride, zoom, ROWS[i].range, 13, 0.5, 14, y + 52, "left", RAMP_MUTED);
   }
 
   const radius = 8 * zoom;
@@ -184,25 +190,78 @@ function fillRect(pixels, stride, x0, y0, x1, y1, color) {
   }
 }
 
+function paintHeader(pixels, stride, zoom, day, queue, totalMinutes) {
+  const fonts = zoom === 2 ? high : standard;
+  const parts = [];
+  if (day) {
+    parts.push({runs: [[day.slice(5).split("-").reverse().join("."), 22, 1, 0]], ramp: RAMP_INK});
+  }
+  parts.push({runs: [[queue, 22, 1, 0]], ramp: RAMP_INK});
+
+  const durRuns = [];
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours || !totalMinutes) durRuns.push([String(hours), 22, 1, 0], ["год", 15, 0.5, 4]);
+  if (mins) durRuns.push([String(mins), 22, 1, durRuns.length ? 6 : 0], ["хв", 15, 0.5, 4]);
+  durRuns.push(["без світла", 15, 0.5, 6]);
+  parts.push({runs: durRuns, ramp: totalMinutes ? RAMP_RED_PAPER : RAMP_INK});
+
+  const sepGap = 10 * zoom;
+  const sepW = 2 * zoom;
+  const measured = parts.map(part => {
+    const items = [];
+    let width = 0;
+    for (const [text, size, spacing, gap] of part.runs) {
+      width += gap * zoom;
+      const layout = layoutText(fonts, text, size, spacing, zoom);
+      items.push({offsetX: width, glyphs: layout.glyphs});
+      width += layout.width;
+    }
+    return {...part, items, width};
+  });
+
+  const totalWidth = measured.reduce((sum, p) => sum + p.width, 0) + (measured.length - 1) * (sepGap * 2 + sepW);
+  let cursor = Math.round(240 * zoom - totalWidth / 2);
+  const baseY = 38 * zoom;
+
+  for (let i = 0; i < measured.length; i++) {
+    if (i > 0) {
+      cursor += sepGap;
+      fillRect(pixels, stride, cursor, 17 * zoom, cursor + sepW, 41 * zoom, IDX_SEP);
+      cursor += sepW + sepGap;
+    }
+    const {items, width, ramp} = measured[i];
+    for (const {offsetX, glyphs} of items) {
+      for (const {left, offset, rows} of glyphs) {
+        const startX = cursor + offsetX + left;
+        for (let r = 0; r < rows.length; r++) {
+          const line = (baseY + offset + r) * stride + 1 + startX;
+          const coverage = rows[r];
+          for (let c = 0; c < coverage.length; c++) {
+            const alpha = coverage.charCodeAt(c) - 48;
+            if (alpha) pixels[line + c] = ramp + alpha - 1;
+          }
+        }
+      }
+    }
+    cursor += width;
+  }
+}
+
 function paintSchedule(size, {hours, queue, day}, elapsed) {
   const {stride, zoom, pixels: base, radius, cornerDx} = loadTemplate(size);
   const pixels = base.slice();
   const minutes = outageMinutes(hours);
+  let totalMinutes = 0;
+  for (let i = 0; i < 1440; i++) totalMinutes += minutes[i];
 
-  // Header: "14.12  |  2.2" (or just "2.2" if undated)
-  if (day) {
-    const dateLabel = day.slice(5).split("-").reverse().join(".");
-    paintText(pixels, stride, zoom, dateLabel, 24, 1, 224, 38, "right", RAMP_INK);
-    fillRect(pixels, stride, 239 * zoom, 17 * zoom, 241 * zoom, 41 * zoom, IDX_SEP);
-    paintText(pixels, stride, zoom, queue, 24, 1, 256, 38, "left", RAMP_INK);
-  } else {
-    paintText(pixels, stride, zoom, queue, 24, 1, 240, 38, "center", RAMP_INK);
-  }
+  // Header: "14.12  |  2.2  |  11 год 30 хв" (or without date if undated)
+  paintHeader(pixels, stride, zoom, day, queue, totalMinutes);
 
-  const cellW = 60 * zoom;
+  const cellW = 59 * zoom;
   const cellH = 70 * zoom;
   const gapX = 5 * zoom;
-  const startX = 80 * zoom;
+  const startX = 84 * zoom;
   const cellLine = new Uint8Array(cellW);
   const dividerHalf = zoom;
 
@@ -244,7 +303,7 @@ function paintSchedule(size, {hours, queue, day}, elapsed) {
       }
 
       // Big centered hour label inside the block.
-      const cxLog = 80 + c * 65 + 30;
+      const cxLog = 84 + c * 64 + 29.5;
       paintCellHour(pixels, stride, zoom, String(hour).padStart(2, "0"), cxLog, yLog + 42);
 
       // Crisp vertical "now" marker on the active hour for updated schedules.

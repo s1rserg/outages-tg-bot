@@ -39,11 +39,11 @@ for (const size of [480, 960]) {
     );
     const sample = (hour, minuteInHour) => {
       const r = Math.floor(hour / 6), c = hour % 6;
-      const x = (80 + c * 65 + minuteInHour) * zoom;
+      const x = (84 + c * 64 + Math.floor((minuteInHour * 59) / 60)) * zoom;
       const y = (58 + r * 80 + 12) * zoom;
       return pixels[y * stride + 1 + x];
     };
-    assert.equal(sample(0, 15), 1); // power on (yellow)
+    assert.equal(sample(0, 15), 1); // power on (mint green)
     assert.equal(sample(6, 15), 2); // power off (red)
     assert.equal(sample(14, 10), 1); // first half of 14:00 is power on
     assert.equal(sample(14, 45), 2); // second half of 14:00 is power off

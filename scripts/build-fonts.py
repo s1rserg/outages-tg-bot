@@ -8,10 +8,11 @@ BOLD = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
 REGULAR = "/System/Library/Fonts/Supplemental/Arial.ttf"
 
 SPECS = [
-    (24, BOLD, "0123456789."),
+    (22, BOLD, "0123456789."),
     (18, BOLD, "0123456789"),
-    (15, BOLD, "НічРанокДеьВр"),
-    (11, REGULAR, "0123456789–"),
+    (17, BOLD, "НічРанокДеьВр"),
+    (15, BOLD, "годхвбезсвітла"),
+    (13, BOLD, "0123456789–"),
 ]
 
 

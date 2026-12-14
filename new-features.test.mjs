@@ -162,7 +162,7 @@ test("elapsed dimming covers past hours on both kinds of blocks and leaves the f
     const hour = Math.floor(minute / 60);
     const r = Math.floor(hour / 6);
     const c = hour % 6;
-    const x = 80 + c * 65 + (minute % 60);
+    const x = 84 + c * 64 + Math.floor(((minute % 60) * 59) / 60);
     const y = 58 + r * 80 + 12;
     const i = y * 481 + 1 + x;
     assert.equal(plain[i] !== dimmed[i], minute < 450, String(minute));
