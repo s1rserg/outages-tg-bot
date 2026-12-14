@@ -1,20 +1,18 @@
-import fonts from "./chart-font.mjs";
+import {Buffer} from "node:buffer";
+import {crc32, deflateSync, inflateSync} from "node:zlib";
+import standard from "./chart-font.mjs";
+import high from "./chart-font-960.mjs";
+import geometry from "./chart-geometry.mjs";
 
-const size = 480;
-const center = size / 2;
-const palette = [250, 252, 249, 122, 197, 112, 237, 91, 91, 28, 59, 59, 176, 188, 186, 102, 123, 122];
-for (const color of [1, 2]) {
-  for (let opacity = 1; opacity < 8; opacity++) {
-    for (let channel = 0; channel < 3; channel++) {
-      palette.push(Math.round((palette[channel] * (8 - opacity) + palette[color * 3 + channel] * opacity) / 8));
-    }
+const center = 240;
+const paper = [16, 19, 25];
+const ink = 17;
+const palette = [...paper];
+for (const color of [[255, 211, 74], [73, 81, 101], [255, 246, 222], [210, 169, 72], [116, 126, 147]]) {
+  for (let opacity = 1; opacity <= 8; opacity++) {
+    palette.push(...color.map((value, i) => Math.round(paper[i] + (value - paper[i]) * opacity / 8)));
   }
 }
-
-const crcTable = Uint32Array.from({length: 256}, (_, value) => {
-  for (let i = 0; i < 8; i++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
-  return value;
-});
 
 function chunk(type, data) {
   const bytes = new Uint8Array(data.length + 12);
@@ -22,26 +20,42 @@ function chunk(type, data) {
   view.setUint32(0, data.length);
   bytes.set(new TextEncoder().encode(type), 4);
   bytes.set(data, 8);
-  let crc = 0xffffffff;
-  for (let i = 4; i < bytes.length - 4; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 255];
-  view.setUint32(bytes.length - 4, crc ^ 0xffffffff);
+  view.setUint32(8 + data.length, crc32(bytes.subarray(4, 8 + data.length)));
   return bytes;
 }
 
-function paintLabel(pixels, stride, label, x, y, fontSize) {
-  const font = fonts[fontSize];
-  const glyphs = Array.from(label, character => font[character]);
-  const width = glyphs.reduce((sum, [advance]) => sum + advance, 0);
-  let left = Math.round(x - width / 2);
-  const top = Math.round(y - fontSize * 0.60);
-  for (const [advance, rows] of glyphs) {
+// Position mixed-size runs on one baseline, keeping digits tabular.
+function paintLabel(pixels, stride, x, baseline, runs, color = ink) {
+  const zoom = (stride - 1) / 480;
+  const fonts = zoom === 2 ? high : standard;
+  x *= zoom;
+  baseline *= zoom;
+  const glyphs = [];
+  let width = 0;
+  for (const [text, size, spacing, gap = 0] of runs) {
+    width += gap * zoom;
+    for (const [index, character] of Array.from(text).entries()) {
+      if (index) width += spacing * zoom;
+      if (character === " ") {
+        width += 4 * zoom;
+        continue;
+      }
+      const font = fonts[size];
+      const [offset, rows] = font[character];
+      const advance = /[0-9]/.test(character) ? font["0"][1][0].length : rows[0].length;
+      glyphs.push({left: width + (advance - rows[0].length) / 2, offset, rows});
+      width += advance;
+    }
+  }
+  for (const {left, offset, rows} of glyphs) {
+    const start = Math.round(x - width / 2 + left);
     for (const [row, coverage] of rows.entries()) {
+      const line = (baseline + offset + row) * stride + 1 + start;
       for (let col = 0; col < coverage.length; col++) {
-        const color = [0, 4, 5, 3][coverage.charCodeAt(col) - 48];
-        if (color) pixels[(top + row) * stride + 1 + left + col] = color;
+        const alpha = coverage.charCodeAt(col) - 48;
+        if (alpha) pixels[line + col] = color + alpha - 1;
       }
     }
-    left += advance;
   }
 }
 
@@ -54,50 +68,76 @@ export function outageMinutes(hours) {
   return minutes;
 }
 
-function paintSchedule(pixels, stride, {hours, queue, day, scope}) {
-  const minutes = outageMinutes(hours);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const dx = x + 0.5 - center;
-      const dy = y + 0.5 - center;
-      const radiusSquared = dx * dx + dy * dy;
-      if (radiusSquared < 117 ** 2 || radiusSquared > 226 ** 2) continue;
-      const radius = Math.sqrt(radiusSquared);
-      const minute = (Math.atan2(dx, -dy) * 720 / Math.PI + 1440) % 1440;
-      const hourDistance = Math.min(minute % 60, 60 - minute % 60) * radius * Math.PI / 720;
-      const coverage = Math.round(8 * Math.max(0, Math.min(1, radius - 117.5, 226.5 - radius, hourDistance - 0.65)));
-      if (!coverage) continue;
-      const color = minutes[Math.floor(minute)] ? 2 : 1;
-      pixels[y * stride + 1 + x] = coverage === 8 ? color : 5 + (color - 1) * 7 + coverage;
-    }
-  }
-  for (let hour = 0; hour < 24; hour++) {
-    const angle = hour * Math.PI / 12;
-    const x = center + 201 * Math.sin(angle);
-    const y = center - 201 * Math.cos(angle);
-    for (let dy = -17; dy <= 17; dy++) {
-      for (let dx = -17; dx <= 17; dx++) {
-        if (dx * dx + dy * dy <= 289) pixels[(Math.round(y) + dy) * stride + 1 + Math.round(x) + dx] = 0;
-      }
-    }
-    paintLabel(pixels, stride, String(hour), x, y, 21);
-  }
-  if (day) paintLabel(pixels, stride, day.slice(5).split("-").reverse().join("."), center, center - 50, 27);
-  paintLabel(pixels, stride, queue, center, center, 72);
-  paintLabel(pixels, stride, scope === "uman" ? "УМАНЬ" : "ОБЛАСТЬ", center, center + 57, 22);
-}
-
-export async function scheduleChart(schedule) {
+// Load once per resolution per isolate. Only plain arrays are shared across requests.
+const dials = new Map();
+function loadDial(size) {
+  if (dials.has(size)) return dials.get(size);
+  const {data, ticks, spans, styles} = geometry[size];
+  const bytes = inflateSync(Buffer.from(data, "base64"));
+  // Packed tick positions, contiguous ring spans, then one 16-bit code per ring pixel.
+  const marks = new Uint32Array(bytes.buffer, bytes.byteOffset, ticks);
+  const runs = new Uint32Array(bytes.buffer, bytes.byteOffset + 4 * ticks, spans);
+  const ring = new Uint16Array(bytes.buffer, bytes.byteOffset + 4 * (ticks + spans),
+    (bytes.length - 4 * (ticks + spans)) / 2);
   const stride = size + 1;
   const pixels = new Uint8Array(size * stride);
-  paintSchedule(pixels, stride, schedule);
+  for (let i = 0; i < marks.length; i += 2) pixels[marks[i]] = ink + marks[i + 1] - 1;
+  for (let hour = 0; hour < 24; hour++) {
+    const angle = hour * Math.PI / 12;
+    const major = hour % 6 === 0;
+    const x = center + 208 * Math.sin(angle);
+    const y = Math.round(center - 208 * Math.cos(angle));
+    paintLabel(pixels, stride, x, y + (major ? 9 : 7), [[String(hour), major ? 25 : 20, 1]]);
+  }
 
+  paintLabel(pixels, stride, center, center + 2, [["БЕЗ СВІТЛА", 17, 2]]);
+  const dial = {pixels, runs, ring, solid: styles.map(key => key >> 6), faded: styles.map(key => key & 63)};
+  dials.set(size, dial);
+  return dial;
+}
+
+function paintSchedule(size, {hours, queue, day}, elapsed) {
+  const stride = size + 1, zoom = size / 480;
+  const dial = loadDial(size);
+  const {runs, ring, solid, faded} = dial;
+  const pixels = dial.pixels.slice();
+  const minutes = outageMinutes(hours);
+  let cursor = 0;
+  for (let i = 0; i < runs.length; i += 2) {
+    const end = runs[i] + runs[i + 1];
+    for (let p = runs[i]; p < end; p++) {
+      const code = ring[cursor++];
+      const minute = code & 2047;
+      const base = (minute < elapsed ? faded : solid)[code >> 11];
+      if (base) pixels[p] = base + minutes[minute] * 8;
+    }
+  }
+
+  if (day) {
+    paintLabel(pixels, stride, center - 35, center - 38, [[day.slice(5).split("-").reverse().join("."), 25, 2]]);
+    for (let y = (center - 58) * zoom; y < (center - 35) * zoom; y++) {
+      pixels.fill(ink + 5, y * stride + (center + 13) * zoom, y * stride + (center + 15) * zoom);
+    }
+  }
+  paintLabel(pixels, stride, center + (day ? 49 : 0), center - 38, [[queue, 25, 2]]);
+
+  const total = minutes.reduce((sum, value) => sum + value, 0);
+  const duration = [];
+  if (total >= 60 || !total) duration.push([String(Math.floor(total / 60)), 48, 2], ["год", 19, 1, 5]);
+  if (total % 60) duration.push([String(total % 60), 48, 2, duration.length ? 9 : 0], ["хв", 19, 1, 5]);
+  paintLabel(pixels, stride, center, center + 55, duration);
+  return pixels;
+}
+
+export async function scheduleChart(schedule, elapsed = 0, size = 480) {
+  if (size !== 480 && size !== 960) throw new RangeError("Unsupported chart size");
+  const pixels = paintSchedule(size, schedule, elapsed);
   const header = new Uint8Array(13);
   const view = new DataView(header.buffer);
   view.setUint32(0, size);
   view.setUint32(4, size);
   header.set([8, 3], 8);
-  const compressed = await new Response(new Blob([pixels]).stream().pipeThrough(new CompressionStream("deflate"))).arrayBuffer();
+  const compressed = deflateSync(pixels, {level: 1});
   return new Blob([
     Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10),
     chunk("IHDR", header), chunk("PLTE", Uint8Array.from(palette)),

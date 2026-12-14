@@ -8,7 +8,7 @@ export function localClock(date) {
   return values.hour + ":" + values.minute;
 }
 
-function intervalsFromMinutes(minutes) {
+export function intervalsFromMinutes(minutes) {
   const result = [];
   const clock = value => String(Math.floor(value / 60)).padStart(2, "0") + ":" + String(value % 60).padStart(2, "0");
   let start = -1;

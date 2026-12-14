@@ -1,4 +1,4 @@
-import {rebuildDay, localClock, upcomingOutages} from "./schedule-history.mjs";
+import {intervalsFromMinutes, rebuildDay, localClock, upcomingOutages} from "./schedule-history.mjs";
 import { scheduleChart, outageMinutes } from "./chart.mjs";
 import { askGemini, needsGemini } from "./gemini.mjs";
 
@@ -40,7 +40,8 @@ export function parsePost(post) {
 
   const schedules = [];
   for (const [index, body] of bodies.entries()) {
-    const hasRegionalLabel = /^[ \t*]*по області(?=[ \t(:*]|$)/iu.test(body);
+    const allConsumers = /^[ \t*]*для (?:всіх|усіх) споживачів Черкаської області[ \t:*]*(?:\r?\n|$)/iu.test(body);
+    const hasRegionalLabel = allConsumers || /^[ \t*]*по області(?=[ \t(:*]|$)/iu.test(body);
     const previous = sections[index];
     const uman = !hasRegionalLabel && (
       /Уманськ/iu.test(index === 0 ? heading : previous) &&
@@ -56,7 +57,8 @@ export function parsePost(post) {
         .map(([, start, end]) => start + "–" + end);
       const hours = [...new Set(intervals)].sort().join(", ");
       if (!hours && !/без відключень|не (?:застосовуються|вимикається|відключається)|відключень не буде/iu.test(row)) continue;
-      schedules.push({id: post.id, scope: uman ? "uman" : "oblast", day, queue, hours});
+      schedules.push({id: post.id, scope: uman ? "uman" : "oblast", day, queue, hours,
+        ...(allConsumers && day ? {appliesToUman: true} : {})});
     }
   }
   return schedules;
@@ -89,11 +91,20 @@ async function readFeed() {
   return posts;
 }
 
-async function send(env, chat, message, keyboard) {
+function compactKeyboard(...keyboard) {
+  return {keyboard, resize_keyboard: true, one_time_keyboard: true};
+}
+
+const menu = compactKeyboard(["Сьогодні", "Підчерга"], ["Довідка", "Нагадування"]);
+const queuePicker = compactKeyboard(
+  queues.slice(0, 4), queues.slice(4, 8), queues.slice(8), ["Назад"],
+);
+
+async function send(env, chat, message, keyboard, parseMode) {
   const response = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/sendMessage", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chat, text: message, reply_markup: keyboard, link_preview_options: { is_disabled: true } }),
+    body: JSON.stringify({ chat_id: chat, text: message, parse_mode: parseMode, reply_markup: keyboard, link_preview_options: { is_disabled: true } }),
     signal: AbortSignal.timeout(10000),
   });
   const result = await response.json();
@@ -101,26 +112,50 @@ async function send(env, chat, message, keyboard) {
 }
 
 function duration(minutes) {
+  if (minutes < 60) return minutes + " хв";
   const hours = Math.floor(minutes / 60);
   return hours + " год" + (minutes % 60 ? " " + minutes % 60 + " хв" : "");
 }
 
+const scheduleDate = new Intl.DateTimeFormat("uk-UA", {
+  day: "numeric", month: "long", timeZone: "UTC",
+});
+
 export function format(row) {
-  const withoutPower = outageMinutes(row.hours).reduce((sum, value) => sum + value, 0);
-  const date = row.day ? row.day.split("-").reverse().join(".") : "дату не вказано в дописі";
-  return [
-    "⚡ Умань · підчерга " + row.queue,
-    "📅 " + date,
+  const updated = row.revision > 1;
+  const title = updated ? "🔄 Графік оновлено" : row.revision === 1 ? "📅 Новий графік" : "📅 Графік";
+  const date = row.day ? scheduleDate.format(new Date(row.day)) : "дату не вказано";
+  const minutes = outageMinutes(row.hours);
+  const total = minutes.reduce((sum, value) => sum + value, 0);
+  const partial = row.day_complete === 0;
+  const lines = [
+    "<b>" + title + " · " + date + "</b>",
+    "Умань · підчерга " + row.queue,
     "",
-    "🔴 Без світла за графіком",
-    row.hours ? row.hours.split(", ").join("\n") : "Відключень немає",
-    "",
-    row.day_complete === 0 ? "⚠️ Повного графіка доби немає. Відомі інтервали:" : "За відновленим графіком на добу",
-    "🔴 Без світла — " + duration(withoutPower),
-    row.day_complete === 0 ? "Підсумок часу зі світлом за добу невідомий" : "🟢 Зі світлом — " + duration(1440 - withoutPower),
-    "",
-    "Джерело: https://t.me/" + channel + "/" + row.post_id,
-  ].join("\n");
+  ];
+
+  if (partial) lines.push("⚠️ Графік неповний");
+  if (!total) {
+    if (partial) lines.push("Години відключень не вказані.");
+    else if (updated && row.day && row.previous_hours) lines.push("🟢 Усі відключення скасовано");
+    else lines.push("🟢 Відключень не заплановано");
+  } else {
+    if (updated && row.day && !partial && row.previous_hours != null) {
+      const previous = outageMinutes(row.previous_hours);
+      const added = intervalsFromMinutes(minutes.map((off, i) => off && !previous[i]));
+      const removed = intervalsFromMinutes(previous.map((off, i) => off && !minutes[i]));
+      if (added) lines.push("🔴 Додали відключення: " + added);
+      if (removed) lines.push("🟢 Скасували відключення: " + removed);
+      if (added || removed) lines.push("");
+    }
+    lines.push("<b>Без світла — " + duration(total) + "</b>");
+    for (const interval of intervalsFromMinutes(minutes).split(", ")) {
+      lines.push("🔴 " + interval);
+    }
+    if (!partial && total < 1440) lines.push("", "🟢 Зі світлом — " + duration(1440 - total));
+  }
+  lines.push("", '<a href="https://t.me/' + channel + '/' + row.post_id + '">Черкасиобленерго</a>');
+  return lines.join("\n");
 }
 
 export function isUmanNotice(text) {
@@ -131,7 +166,7 @@ export function isUmanNotice(text) {
 
 async function saveNotices(db, posts) {
   const today = kyivDay(new Date());
-  const statements = [];
+  const notices = new Map();
   for (const post of posts) {
     if (!post.datetime || !Number.isSafeInteger(post.id) || !isUmanNotice(post.text)) continue;
     const timestamp = new Date(post.datetime);
@@ -140,23 +175,29 @@ async function saveNotices(db, posts) {
     const explicit = explicitDays(post.text, published);
     const day = explicit.size ? [...explicit].sort().at(-1) : published;
     if (day < today) continue;
-    statements.push(db.prepare(`
-      INSERT INTO notices (post_id, text, day) VALUES (?, ?, ?)
-      ON CONFLICT(post_id) DO UPDATE SET text = excluded.text, day = excluded.day,
-        revision = notices.revision + 1 WHERE notices.text <> excluded.text
-    `).bind(post.id, post.text, day));
+    notices.set(post.id, {post_id: post.id, text: post.text, day});
   }
-  if (statements.length) await db.batch(statements);
+  if (!notices.size) return;
+  await db.prepare(`
+    INSERT INTO outages_bot.notices (post_id, text, day)
+    SELECT post_id, text, day FROM jsonb_populate_recordset(NULL::outages_bot.notices, $1)
+    ORDER BY post_id
+    ON CONFLICT(post_id) DO UPDATE SET text = excluded.text, day = excluded.day,
+      revision = notices.revision + 1 WHERE notices.text <> excluded.text
+  `).bind(JSON.stringify([...notices.values()])).run();
 }
 
 async function deliverNotices(env) {
   const today = kyivDay(new Date());
-  await env.DB.prepare("DELETE FROM notice_deliveries WHERE post_id IN (SELECT post_id FROM notices WHERE day < ?)")
-    .bind(today).run();
   const {results} = await env.DB.prepare(`
-    SELECT d.*, n.text FROM notice_deliveries d JOIN notices n USING (post_id, revision)
+    WITH expired AS (
+      DELETE FROM outages_bot.notice_deliveries d USING outages_bot.notices n
+      WHERE d.post_id = n.post_id AND n.day < $1
+    )
+    SELECT d.*, n.text FROM outages_bot.notice_deliveries d JOIN outages_bot.notices n USING (post_id, revision)
+    WHERE n.day >= $1
     ORDER BY post_id, chat_id LIMIT 10
-  `).all();
+  `).bind(today).all();
   for (const row of results) {
     const text = "⚠️ Повідомлення для Уманського району\n\n" + row.text.slice(0, 3700) +
       "\n\nДжерело: https://t.me/" + channel + "/" + row.post_id;
@@ -164,9 +205,9 @@ async function deliverNotices(env) {
       const result = await send(env, row.chat_id, text);
       if (result.status === 429) break;
       if (result.status === 403) {
-        await env.DB.prepare("DELETE FROM subscribers WHERE chat_id = ?").bind(row.chat_id).run();
+        await env.DB.prepare("DELETE FROM outages_bot.subscribers WHERE chat_id = $1").bind(row.chat_id).run();
       } else if (result.ok) {
-        await env.DB.prepare("DELETE FROM notice_deliveries WHERE post_id = ? AND revision = ? AND chat_id = ?")
+        await env.DB.prepare("DELETE FROM outages_bot.notice_deliveries WHERE post_id = $1 AND revision = $2 AND chat_id = $3")
           .bind(row.post_id, row.revision, row.chat_id).run();
       }
     } catch {
@@ -175,43 +216,82 @@ async function deliverNotices(env) {
   }
 }
 
-async function sendSchedules(env, chat, rows, charts = new Map()) {
+function kyivMinute(now) {
+  const [hour, minute] = localClock(now).split(":").map(Number);
+  return hour * 60 + minute;
+}
+
+export function elapsedMinutes(row, now) {
+  return row.revision > 1 && row.day === kyivDay(now) ? kyivMinute(now) : 0;
+}
+
+// Telegram photo IDs are bot-specific. Keep only a small, per-isolate cache.
+// Captions and keyboards are always built for the current recipient.
+const photoIds = new Map();
+
+async function sendSchedules(env, chat, rows, charts = new Map(), keyboard) {
   const caption = rows.map(format).join("\n\n");
   try {
-    const form = new FormData();
-    form.set("chat_id", String(chat));
     const album = rows.length > 1;
-    for (const [index, row] of rows.entries()) {
-      const key = JSON.stringify([row.scope, row.day, row.queue, row.hours]);
-      if (!charts.has(key)) charts.set(key, await scheduleChart(row));
-      form.set(album ? "chart" + index : "photo", charts.get(key), row.scope + ".png");
-    }
-    if (album) {
-      form.set("media", JSON.stringify(rows.map((row, index) => ({
-        type: "photo", media: "attach://chart" + index, caption: index === 0 ? caption : undefined,
-      }))));
-    } else {
-      form.set("caption", caption);
-    }
-    const method = album ? "sendMediaGroup" : "sendPhoto";
-    const response = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/" + method, {
-      method: "POST", body: form, signal: AbortSignal.timeout(10000),
+    const now = new Date();
+    const size = env.CHART_SIZE === "960" ? 960 : 480;
+    const photos = rows.map(row => {
+      const elapsed = elapsedMinutes(row, now);
+      const key = JSON.stringify([env.BOT_TOKEN.split(":")[0], size, row.scope, row.day, row.queue, row.hours, elapsed]);
+      return {row, elapsed, key, id: album ? undefined : photoIds.get(key)};
     });
-    const result = await response.json();
-    if (result.error_code !== 400) {
+    const photo = photos[0];
+    const method = album ? "sendMediaGroup" : "sendPhoto";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const form = new FormData();
+      form.set("chat_id", String(chat));
+      for (const [index, {row, elapsed, key, id}] of photos.entries()) {
+        if (id) {
+          form.set("photo", id);
+        } else {
+          if (!charts.has(key)) charts.set(key, await scheduleChart(row, elapsed, size));
+          form.set(album ? "chart" + index : "photo", charts.get(key), row.scope + ".png");
+        }
+      }
+      if (album) {
+        form.set("media", JSON.stringify(rows.map((row, index) => ({
+          type: "photo", media: "attach://chart" + index, caption: index === 0 ? caption : undefined,
+          parse_mode: index === 0 ? "HTML" : undefined,
+        }))));
+      } else {
+        form.set("caption", caption);
+        if (keyboard) form.set("reply_markup", JSON.stringify(keyboard));
+        form.set("parse_mode", "HTML");
+      }
+      const response = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/" + method, {
+        method: "POST", body: form, signal: AbortSignal.timeout(10000),
+      });
+      const result = await response.json();
+      // Only retry a rejected cached ID. Never resend an ambiguous network failure.
+      if (result.error_code === 400) {
+        if (!photo.id) break;
+        photoIds.delete(photo.key);
+        photo.id = undefined;
+        continue;
+      }
+      const id = result.result?.photo?.at(-1)?.file_id;
+      if (response.ok && result.ok && !album && !photo.id && id) {
+        if (photoIds.size >= 64) photoIds.delete(photoIds.keys().next().value);
+        photoIds.set(photo.key, id);
+      }
       return {ok: response.ok && result.ok, status: result.error_code ?? response.status};
     }
   } catch {
     console.error("Schedule photo could not be generated or sent");
   }
-  return send(env, chat, caption);
+  return send(env, chat, caption, keyboard, "HTML");
 }
 
-async function showToday(env, chat, queue) {
+async function showToday(env, chat, queue, keyboard) {
   const today = kyivDay(new Date());
   const {results} = await env.DB.prepare(`
-    SELECT scope, day, queue, hours, post_id, day_complete FROM schedules
-    WHERE scope = 'uman' AND queue = ? AND (day = ? OR day = '')
+    SELECT scope, day, queue, hours, post_id, day_complete FROM outages_bot.schedules
+    WHERE scope = 'uman' AND queue = $1 AND (day = $2 OR day = '')
     ORDER BY scope, day DESC
   `).bind(queue, today).all();
   const schedules = new Map();
@@ -220,10 +300,10 @@ async function showToday(env, chat, queue) {
   }
   if (schedules.size === 0) {
     await send(env, chat, "Поки немає графіка на сьогодні для підчерги " + queue +
-      ". Спробуй ще раз після наступної перевірки каналу.", menu);
+      ". Спробуй ще раз після наступної перевірки каналу.", keyboard);
     return;
   }
-  await sendSchedules(env, chat, [...schedules.values()]);
+  await sendSchedules(env, chat, [...schedules.values()], undefined, keyboard);
 }
 
 function scheduleKey({scope, day, queue}) {
@@ -233,7 +313,7 @@ function scheduleKey({scope, day, queue}) {
 async function readGeminiRows(env, raw, published, allowRequest) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw.id + "\n" + raw.text));
   const key = Array.from(new Uint8Array(hash), value => value.toString(16).padStart(2, "0")).join("");
-  const cached = await env.DB.prepare("SELECT rows_json FROM gemini_post_cache WHERE source_hash = ?").bind(key).first();
+  const cached = await env.DB.prepare("SELECT rows_json FROM outages_bot.gemini_post_cache WHERE source_hash = $1").bind(key).first();
   if (cached) return {rows: JSON.parse(cached.rows_json), requested: false};
   const allowedDays = explicitDays(raw.text, published);
   if (/сьогодні/iu.test(raw.text)) allowedDays.add(published);
@@ -243,7 +323,7 @@ async function readGeminiRows(env, raw, published, allowRequest) {
   }
   if (!allowRequest || !allowedDays.size) return {rows: [], requested: false};
   const rows = await askGemini(env, raw.text, published, allowedDays);
-  await env.DB.prepare("INSERT OR IGNORE INTO gemini_post_cache (source_hash, rows_json) VALUES (?, ?)")
+  await env.DB.prepare("INSERT INTO outages_bot.gemini_post_cache (source_hash, rows_json) VALUES ($1, $2) ON CONFLICT (source_hash) DO NOTHING")
     .bind(key, JSON.stringify(rows)).run();
   return {rows, requested: true};
 }
@@ -252,7 +332,7 @@ async function updateSchedules(env) {
   const db = env.DB;
   const today = kyivDay(new Date());
   const latest = new Map();
-  const sourceWrites = [];
+  const sourceWrites = new Map();
   let requestsLeft = 3;
   const posts = (await readFeed()).sort((a, b) => a.id - b.id);
   await saveNotices(db, posts);
@@ -272,7 +352,7 @@ async function updateSchedules(env) {
           if (recognized >= 0 && row.kind === "full") continue;
           let intervals = row.intervals;
           if (row.kind === "replace") {
-            const base = await db.prepare("SELECT hours, post_id FROM schedules WHERE scope = ? AND day = ? AND queue = ?")
+            const base = await db.prepare("SELECT hours, post_id FROM outages_bot.schedules WHERE scope = $1 AND day = $2 AND queue = $3")
               .bind(row.scope, row.day, row.queue).first();
             const pending = latest.get(key);
             const hours = (pending && pending.id >= (base?.post_id ?? 0) ? pending.hours : base?.hours)?.split(", ");
@@ -290,52 +370,88 @@ async function updateSchedules(env) {
       }
     }
     for (const post of parsed) {
-      if (post.scope !== "uman" || (post.day && post.day < today)) continue;
-      const key = scheduleKey(post);
-      sourceWrites.push(db.prepare(`
-        INSERT INTO schedule_sources(post_id, scope, day, queue, hours, published, is_update)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(post_id, scope, day, queue) DO UPDATE SET hours=excluded.hours,
-          published=excluded.published, is_update=excluded.is_update
-      `).bind(post.id, post.scope, post.day, post.queue, post.hours, raw.datetime,
-        Number(/оновлен|коригув/iu.test(raw.text.slice(0, raw.text.indexOf("Години відсутності"))))));
-      latest.set(key, post);
+      if ((post.scope !== "uman" && !post.appliesToUman) || (post.day && post.day < today)) continue;
+      const key = scheduleKey({...post, scope: "uman"});
+      sourceWrites.set(post.id + "/" + scheduleKey(post), {
+        post_id: post.id, scope: post.scope, day: post.day, queue: post.queue, hours: post.hours,
+        published: raw.datetime,
+        is_update: Number(/оновлен|коригув/iu.test(raw.text.slice(0, raw.text.indexOf("Години відсутності")))),
+      });
+      if (post.scope === "uman" || latest.get(key)?.scope !== "uman") latest.set(key, post);
     }
   }
   if (!latest.size) return;
-  for (let offset = 0; offset < sourceWrites.length; offset += 50) {
-    await db.batch(sourceWrites.slice(offset, offset + 50));
+  await db.prepare(`
+    INSERT INTO outages_bot.schedule_sources (post_id, scope, day, queue, hours, published, is_update)
+    SELECT post_id, scope, day, queue, hours, published, is_update
+    FROM jsonb_populate_recordset(NULL::outages_bot.schedule_sources, $1)
+    ORDER BY post_id, scope, day, queue
+    ON CONFLICT(post_id, scope, day, queue) DO UPDATE SET hours = excluded.hours,
+      published = excluded.published, is_update = excluded.is_update
+    WHERE schedule_sources.hours <> excluded.hours
+      OR schedule_sources.published <> excluded.published
+      OR schedule_sources.is_update <> excluded.is_update
+  `).bind(JSON.stringify([...sourceWrites.values()])).run();
+
+  const keys = [...latest.values()].map(({day, queue}) => ({day, queue}));
+  const {results} = await db.prepare(`
+    SELECT source.* FROM outages_bot.schedule_sources source
+    JOIN jsonb_to_recordset($1) AS requested(day text, queue text) USING (day, queue)
+    ORDER BY day, queue, post_id
+  `).bind(JSON.stringify(keys)).all();
+  const histories = new Map();
+  for (const source of results) {
+    const key = source.day + "/" + source.queue;
+    if (!histories.has(key)) histories.set(key, []);
+    histories.get(key).push(source);
   }
-  for (const post of latest.values()) {
-    const {results} = await db.prepare("SELECT * FROM schedule_sources WHERE scope=? AND day=? AND queue=? ORDER BY post_id")
-      .bind(post.scope, post.day, post.queue).all();
-    Object.assign(post, rebuildDay(results));
-  }
-  await db.batch([...latest.values()].map(post => db.prepare(`
-    INSERT INTO schedules (scope, day, queue, post_id, hours, day_complete) VALUES (?, ?, ?, ?, ?, ?)
+  const schedules = [...histories.values()].map(history => {
+    // A province-wide schedule can fill in the day before a Uman-specific update.
+    const firstUman = history.find(source => source.scope === "uman");
+    const sources = firstUman
+      ? history.filter(source => source.scope === "uman" || source.post_id < firstUman.post_id)
+      : history;
+    const {day, queue, post_id} = sources.at(-1);
+    return {day, queue, post_id, ...rebuildDay(sources)};
+  });
+  await db.prepare(`
+    INSERT INTO outages_bot.schedules (scope, day, queue, post_id, hours, day_complete)
+    SELECT 'uman', candidate.day, candidate.queue, candidate.post_id, candidate.hours, candidate.day_complete
+    FROM jsonb_populate_recordset(NULL::outages_bot.schedules, $1) AS candidate
+    WHERE candidate.post_id = (
+      SELECT COALESCE(MAX(CASE WHEN scope = 'uman' THEN post_id END), MAX(post_id))
+      FROM outages_bot.schedule_sources WHERE day = candidate.day AND queue = candidate.queue
+    )
+    ORDER BY candidate.day, candidate.queue
     ON CONFLICT(scope, day, queue) DO UPDATE SET post_id = excluded.post_id,
       hours = excluded.hours, day_complete = excluded.day_complete,
-      revision = schedules.revision + (schedules.hours <> excluded.hours OR schedules.day_complete <> excluded.day_complete)
-    WHERE excluded.post_id >= schedules.post_id
+      revision = schedules.revision + CASE
+        WHEN schedules.hours <> excluded.hours OR schedules.day_complete <> excluded.day_complete THEN 1 ELSE 0
+      END
+    WHERE (excluded.post_id >= schedules.post_id OR EXISTS (
+        SELECT 1 FROM outages_bot.schedule_sources
+        WHERE scope = 'oblast' AND day = schedules.day AND queue = schedules.queue AND post_id = schedules.post_id
+      ))
       AND (excluded.post_id <> schedules.post_id OR excluded.hours <> schedules.hours OR excluded.day_complete <> schedules.day_complete)
-  `).bind(post.scope, post.day, post.queue, post.id, post.hours, post.day_complete)));
+  `).bind(JSON.stringify(schedules)).run();
 }
 
 async function deliver(env) {
   const today = kyivDay(new Date());
-  await env.DB.prepare("DELETE FROM deliveries WHERE day <> '' AND day < ?").bind(today).run();
   const {results} = await env.DB.prepare(`
-    WITH pending AS (
-      SELECT d.*, s.hours, s.post_id, s.day_complete FROM deliveries d
-      JOIN schedules s USING (scope, day, queue, revision)
-      WHERE s.scope = 'uman'
+    WITH expired AS (
+      DELETE FROM outages_bot.deliveries WHERE day <> '' AND day < $1
+    ), pending AS (
+      SELECT d.*, s.hours, s.post_id, s.day_complete FROM outages_bot.deliveries d
+      JOIN outages_bot.schedules s USING (scope, day, queue, revision)
+      WHERE s.scope = 'uman' AND (s.day = '' OR s.day >= $1)
     ), groups AS (
       SELECT chat_id, queue, day, post_id FROM pending
       GROUP BY chat_id, queue, day, post_id ORDER BY MIN(revision), chat_id, post_id LIMIT 10
     )
     SELECT pending.* FROM pending JOIN groups USING (chat_id, queue, day, post_id)
     ORDER BY chat_id, post_id, day, scope
-  `).all();
+  `).bind(today).all();
   const groups = new Map();
   for (const row of results) {
     const key = JSON.stringify([row.chat_id, row.queue, row.day, row.post_id]);
@@ -349,11 +465,14 @@ async function deliver(env) {
       const result = await sendSchedules(env, chat, rows, charts);
       if (result.status === 429) break;
       if (result.status === 403) {
-        await env.DB.prepare("DELETE FROM subscribers WHERE chat_id = ?").bind(chat).run();
+        await env.DB.prepare("DELETE FROM outages_bot.subscribers WHERE chat_id = $1").bind(chat).run();
       } else if (result.ok) {
-        await env.DB.batch(rows.map(row => env.DB.prepare(
-          "DELETE FROM deliveries WHERE scope = ? AND day = ? AND queue = ? AND revision = ? AND chat_id = ?"
-        ).bind(row.scope, row.day, row.queue, row.revision, chat)));
+        await env.DB.prepare(`
+          DELETE FROM outages_bot.deliveries pending
+          USING jsonb_populate_recordset(NULL::outages_bot.deliveries, $1) AS sent
+          WHERE (pending.scope, pending.day, pending.queue, pending.revision, pending.chat_id) =
+            (sent.scope, sent.day, sent.queue, sent.revision, sent.chat_id)
+        `).bind(JSON.stringify(rows)).run();
       } else {
         console.error("Telegram delivery failed", result.status);
       }
@@ -366,12 +485,11 @@ async function deliver(env) {
 async function deliverReminders(env) {
   const now = new Date();
   const day = kyivDay(now);
-  const clock = localClock(now);
-  const minute = Number(clock.slice(0, 2)) * 60 + Number(clock.slice(3));
+  const minute = kyivMinute(now);
   const tomorrow = kyivDay(new Date(now.getTime() + 86400000));
   const {results} = await env.DB.prepare(`
-    SELECT u.chat_id, u.queue, s.hours, s.day FROM subscribers u JOIN schedules s ON s.queue=u.queue
-    WHERE u.reminders=1 AND s.scope='uman' AND s.day IN (?,?)
+    SELECT u.chat_id, u.queue, s.hours, s.day FROM outages_bot.subscribers u JOIN outages_bot.schedules s ON s.queue=u.queue
+    WHERE u.reminders=1 AND s.scope='uman' AND s.day IN ($1,$2)
   `).bind(day, tomorrow).all();
   let sent = 0;
   for (const subscriber of results) {
@@ -379,7 +497,7 @@ async function deliverReminders(env) {
     for (const start of upcomingOutages(subscriber.hours, relativeMinute)) {
       if (sent >= 10) return;
       const claim = await env.DB.prepare(
-        "INSERT OR IGNORE INTO reminder_sent(chat_id,day,queue,start) VALUES(?,?,?,?) RETURNING chat_id"
+        "INSERT INTO outages_bot.reminder_sent (chat_id, day, queue, start) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING chat_id"
       ).bind(subscriber.chat_id, subscriber.day, subscriber.queue, start).first();
       if (!claim) continue;
       sent++;
@@ -389,7 +507,7 @@ async function deliverReminders(env) {
           "\nЗа " + remaining + " хв, о " + start + ", за графіком почнеться відключення.");
         if (!result.ok) throw new Error("Reminder rejected");
       } catch {
-        await env.DB.prepare("DELETE FROM reminder_sent WHERE chat_id=? AND day=? AND queue=? AND start=?")
+        await env.DB.prepare("DELETE FROM outages_bot.reminder_sent WHERE chat_id=$1 AND day=$2 AND queue=$3 AND start=$4")
           .bind(subscriber.chat_id, subscriber.day, subscriber.queue, start).run();
       }
     }
@@ -397,6 +515,17 @@ async function deliverReminders(env) {
 }
 
 const buttons = {
+  "Сьогодні": "/today",
+  "Підчерга": "/queue",
+  "Довідка": "/help",
+  "Нагадування": "/reminders",
+  "Увімкнути нагадування": "/reminders on",
+  "Вимкнути нагадування": "/reminders off",
+  "Назад": "/menu",
+};
+
+// Clients may still have the previous layout until their first tap.
+const legacyButtons = {
   "⏰ Нагадування за 20 хв": "/reminders",
   "✅ Увімкнути нагадування": "/reminders on",
   "❌ Вимкнути нагадування": "/reminders off",
@@ -405,32 +534,14 @@ const buttons = {
   "⚙️ Обрати підчергу": "/queue",
   "🔕 Вимкнути сповіщення": "/stop",
   "❔ Довідка": "/help",
-  "↩️ Назад": "/help",
+  "↩️ Назад": "/menu",
 };
-const menu = {
-  keyboard: [
-    ["📅 Графік на сьогодні"],
-    ["⏰ Нагадування за 20 хв"],
-    ["⚙️ Обрати підчергу", "❔ Довідка"],
-    ["🔔 Увімкнути сповіщення", "🔕 Вимкнути сповіщення"],
-  ],
-  resize_keyboard: true,
-  is_persistent: true,
-};
-const queuePicker = {
-  ...menu,
-  keyboard: [
-    queues.slice(0, 4).map(queue => "Підчерга " + queue),
-    queues.slice(4, 8).map(queue => "Підчерга " + queue),
-    queues.slice(8).map(queue => "Підчерга " + queue),
-    ["↩️ Назад"],
-  ],
-};
-
 export default {
-  async scheduled(_event, env) {
+  async scheduled(event, env) {
+    // Refresh the feed every five minutes and keep delivery on the cron's cadence.
+    const refreshFeed = Math.floor(event.scheduledTime / 60000) % 5 === 0;
     const stages = [
-      ["updateSchedules", updateSchedules],
+      ...(refreshFeed ? [["updateSchedules", updateSchedules]] : []),
       ["deliverNotices", deliverNotices],
       ["deliver", deliver],
       ["deliverReminders", deliverReminders],
@@ -450,15 +561,15 @@ export default {
   async fetch(request, env) {
     if (new URL(request.url).pathname === "/health" && request.method === "GET") {
       try {
-        await env.DB.prepare("SELECT reminders FROM subscribers LIMIT 1").all();
-        await env.DB.prepare("SELECT day_complete FROM schedules LIMIT 1").all();
-        await env.DB.prepare("SELECT post_id FROM schedule_sources LIMIT 1").all();
-        await env.DB.prepare("SELECT start FROM reminder_sent LIMIT 1").all();
+        await env.DB.prepare("SELECT reminders FROM outages_bot.subscribers LIMIT 1").all();
+        await env.DB.prepare("SELECT day_complete FROM outages_bot.schedules LIMIT 1").all();
+        await env.DB.prepare("SELECT post_id FROM outages_bot.schedule_sources LIMIT 1").all();
+        await env.DB.prepare("SELECT start FROM outages_bot.reminder_sent LIMIT 1").all();
         const configured = Boolean(env.BOT_TOKEN && env.WEBHOOK_SECRET);
         return Response.json({ok: configured, database: "ready", secrets: configured ? "ready" : "missing"},
           {status: configured ? 200 : 503});
       } catch {
-        return Response.json({ok: false, database: "check binding DB and migrations through 0005"}, {status: 503});
+        return Response.json({ok: false, database: "unavailable"}, {status: 503});
       }
     }
     if (new URL(request.url).pathname !== "/telegram" || request.method !== "POST") {
@@ -471,63 +582,72 @@ export default {
     if (message?.chat?.type !== "private") return new Response("OK");
     const chat = message.chat.id;
     const input = (message.text ?? "").trim();
-    const queueButton = /^Підчерга ([1-6]\.[12])$/u.exec(input);
+    const queueButton = /^(?:Підчерга )?([1-6]\.[12])$/u.exec(input);
     const action = queueButton ? "/queue " + queueButton[1]
-      : Object.hasOwn(buttons, input) ? buttons[input] : input;
+      : Object.hasOwn(buttons, input) ? buttons[input]
+      : Object.hasOwn(legacyButtons, input) ? legacyButtons[input] : input;
     const [address, ...args] = action.split(/\s+/u);
     const command = address.split("@")[0];
-    if (command === "/start") {
+    // Re-sending the keyboard on every answer would reopen it after each tap.
+    const restoreMenu = Object.hasOwn(buttons, input) ? undefined : menu;
+    if (command === "/menu") {
+      await send(env, chat, "Обери дію.", menu);
+    } else if (command === "/start") {
       const subscriber = await env.DB.prepare(
-        "INSERT INTO subscribers (chat_id) VALUES (?) ON CONFLICT(chat_id) DO UPDATE SET chat_id = excluded.chat_id RETURNING queue"
+        "INSERT INTO outages_bot.subscribers (chat_id) VALUES ($1) ON CONFLICT(chat_id) DO UPDATE SET chat_id = excluded.chat_id RETURNING queue"
       ).bind(chat).first();
       await send(env, chat, "Підписка активна. Твоя підчерга — " + subscriber.queue +
-        ". Щоб змінити її, натисни «Обрати підчергу».", menu);
+        ". Щоб змінити її, натисни «Підчерга». Меню можна відкрити значком клавіатури біля поля вводу.", menu);
       await showToday(env, chat, subscriber.queue);
     } else if (command === "/today") {
-      const subscriber = await env.DB.prepare("SELECT queue FROM subscribers WHERE chat_id = ?").bind(chat).first();
-      if (subscriber) await showToday(env, chat, subscriber.queue);
-      else await send(env, chat, "Щоб побачити свій графік, спочатку обери підчергу.", queuePicker);
+      const subscriber = await env.DB.prepare("SELECT queue FROM outages_bot.subscribers WHERE chat_id = $1").bind(chat).first();
+      if (subscriber) await showToday(env, chat, subscriber.queue, restoreMenu);
+      else await send(env, chat, "Щоб побачити графік, обери свою підчергу.", queuePicker);
     } else if (command === "/queue") {
       if (args.length === 0) {
-        const subscriber = await env.DB.prepare("SELECT queue FROM subscribers WHERE chat_id = ?").bind(chat).first();
+        const subscriber = await env.DB.prepare("SELECT queue FROM outages_bot.subscribers WHERE chat_id = $1").bind(chat).first();
         await send(env, chat, subscriber
-          ? "Твоя підчерга — " + subscriber.queue + ". Натисни на потрібну підчергу, щоб змінити її."
-          : "Підписка вимкнена. Вибери підчергу, щоб увімкнути сповіщення.", queuePicker);
+          ? "Твоя підчерга — " + subscriber.queue + ". Обери іншу або натисни «Назад»."
+          : "Обери підчергу, щоб отримувати графік.", queuePicker);
       } else if (args.length === 1 && queues.includes(args[0])) {
         await env.DB.prepare(
-          "INSERT INTO subscribers (chat_id, queue) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET queue = excluded.queue"
+          "INSERT INTO outages_bot.subscribers (chat_id, queue) VALUES ($1, $2) ON CONFLICT(chat_id) DO UPDATE SET queue = excluded.queue"
         ).bind(chat, args[0]).run();
         await send(env, chat, "Підчерга " + args[0] + " збережена. Надсилатиму оновлення уманського графіка для неї.", menu);
         await showToday(env, chat, args[0]);
       } else {
-        await send(env, chat, "Введи підчергу від 1.1 до 6.2. Наприклад, /queue 3.1.", queuePicker);
+        await send(env, chat, "Обери підчергу від 1.1 до 6.2.", queuePicker);
       }
     } else if (command === "/stop") {
-      await env.DB.prepare("DELETE FROM subscribers WHERE chat_id = ?").bind(chat).run();
-      await send(env, chat, "Підписку вимкнено.", menu);
+      await env.DB.prepare("DELETE FROM outages_bot.subscribers WHERE chat_id = $1").bind(chat).run();
+      await send(env, chat, "Підписку вимкнено. Щоб поновити її, натисни «Підчерга».", menu);
     } else if (command === "/reminders") {
-      const subscriber = await env.DB.prepare("SELECT reminders FROM subscribers WHERE chat_id=?").bind(chat).first();
+      const subscriber = await env.DB.prepare("SELECT reminders FROM outages_bot.subscribers WHERE chat_id=$1").bind(chat).first();
       if (!subscriber) {
-        await send(env, chat, "Спочатку підключися командою /start.", menu);
+        await send(env, chat, "Спочатку обери підчергу.", queuePicker);
       } else {
-        if (args[0] === "on" || args[0] === "off") {
-          await env.DB.prepare("UPDATE subscribers SET reminders=? WHERE chat_id=?")
+        const changed = args[0] === "on" || args[0] === "off";
+        if (changed) {
+          await env.DB.prepare("UPDATE outages_bot.subscribers SET reminders=$1 WHERE chat_id=$2")
             .bind(Number(args[0] === "on"), chat).run();
           subscriber.reminders = Number(args[0] === "on");
         }
-        await send(env, chat, "Нагадування за 20 хв " + (subscriber.reminders ? "увімкнені." : "вимкнені.") +
-          "\nПеревірка кожні 5 хвилин, тому повідомлення може прийти за 15–20 хв до початку.",
-          {...menu, keyboard: [["✅ Увімкнути нагадування"], ["❌ Вимкнути нагадування"], ["↩️ Назад"]]});
+        const toggle = subscriber.reminders ? "Вимкнути нагадування" : "Увімкнути нагадування";
+        await send(env, chat, "Нагадування за 15–20 хв до відключення " +
+          (subscriber.reminders ? "увімкнені." : "вимкнені."),
+          changed ? menu : compactKeyboard([toggle], ["Назад"]));
       }
     } else if (command === "/help") {
       await send(env, chat, [
-        "Бот повідомляє про уманський графік і важливі оголошення для Уманського району.",
-        "🔔 Увімкнути сповіщення (/start) — підписка з підчергою 2.2 за замовчуванням.",
-        "📅 Графік на сьогодні (/today) — показати збережені години для твоєї підчерги.",
-        "⚙️ Обрати підчергу (/queue) — показати поточну підчергу та вибрати іншу.",
-        "⏰ Нагадування за 20 хв (/reminders) — за замовчуванням вимкнені.",
-        "🔕 Вимкнути сповіщення (/stop) — відписатися від розсилки.",
-      ].join("\n\n"), menu);
+        "Сьогодні — графік твоєї підчерги.",
+        "Підчерга — переглянути або змінити номер.",
+        "Нагадування — увімкнути чи вимкнути попередження за 15–20 хв.",
+        "",
+        "Жовтим позначено години зі світлом, сірим — відключення. Штрихування показує час, що вже минув.",
+        "",
+        "Щоб знову відкрити меню, натисни значок клавіатури біля поля вводу.",
+        "Підписатися — /start · Відписатися — /stop",
+      ].join("\n"), restoreMenu);
     }
     return new Response("OK");
   },

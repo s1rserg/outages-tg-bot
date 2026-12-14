@@ -26,6 +26,19 @@ test("recognizes the date from the original notice", () => {
   assert.equal(parsePost({...post, text})?.day, "2026-11-17");
 });
 
+test("marks a dated schedule for all Cherkasy Oblast consumers as applicable to Uman", () => {
+  const heading = "25 листопада з 06:00 до 24:00 у Черкаській області будуть застосовані графіки погодинних відключень (ГПВ).";
+  const label = "для всіх споживачів Черкаської області";
+  const text = heading + "\n🔹 **Години відсутності електропостачання " + label + ":**\n\n"
+    + "2.2 08:00 - 10:00, 14:00 - 17:00, 20:00 - 22:00\n3.2 10:00 - 12:00, 15:00 - 18:00, 22:00 - 24:00";
+  assert.deepEqual(parseSchedules({...post, text}).map(({day, queue, appliesToUman}) => [day, queue, appliesToUman]), [
+    ["2026-11-25", "2.2", true],
+    ["2026-11-25", "3.2", true],
+  ]);
+  const excluded = text.replace(label, label + " (крім ВСП «Уманські енергетичні мережі»)");
+  assert.ok(parseSchedules({...post, text: excluded}).every(row => !row.appliesToUman));
+});
+
 test("keeps the undated temporary Uman schedule separate", () => {
   const text = "В частині Уманського району застосовуються тимчасові індивідуальні графіки.\nГодини відсутності електропостачання:\n2.2 06:00 - 09:00";
   assert.deepEqual(parsePost({...post, text}), { id: 100, scope: "uman", day: "", hours: "06:00–09:00" });

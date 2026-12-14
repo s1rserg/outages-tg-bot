@@ -1,11 +1,11 @@
 name = "outages-tg-bot"
-main = "worker.mjs"
+main = "postgres-worker.mjs"
 compatibility_date = "2026-11-17"
+compatibility_flags = ["nodejs_compat"]
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
 
-[[d1_databases]]
-binding = "DB"
-database_name = "outages-tg-bot"
-database_id = "00000000-0000-0000-0000-000000000000"
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "00000000000000000000000000000000"

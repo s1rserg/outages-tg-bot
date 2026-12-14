@@ -1,0 +1,10 @@
+{
+  "dependencies": {
+    "pg": "8.20.0"
+  },
+  "name": "outages-tg-bot",
+  "scripts": {
+    "test": "node --test"
+  },
+  "private": true
+}
