@@ -7,7 +7,7 @@ import worker from "./worker.mjs";
 async function decode(image, size) {
   const png = Buffer.from(await image.arrayBuffer());
   assert.equal(png.readUInt32BE(16), size);
-  assert.equal(png.readUInt32BE(20), (size * 384) / 480);
+  assert.equal(png.readUInt32BE(20), size);
   const chunks = {};
   for (let i = 8; i < png.length;) {
     const end = i + png.readUInt32BE(i) + 8;
@@ -19,7 +19,7 @@ async function decode(image, size) {
 }
 
 for (const size of [480, 960]) {
-  test(`renders valid ${size}px block schedule PNG across full, partial, empty and undated schedules`, async () => {
+  test(`renders valid ${size}px circular schedule PNG across full, partial, empty and undated schedules`, async () => {
     const zoom = size / 480;
     const stride = size + 1;
     for (const row of [
@@ -29,24 +29,23 @@ for (const size of [480, 960]) {
     ]) {
       for (const elapsed of [0, 437, 1439]) {
         const {pixels} = await decode(await scheduleChart(row, elapsed, size), size);
-        assert.equal(pixels.length, stride * 384 * zoom);
+        assert.equal(pixels.length, stride * size);
       }
     }
-    // Verify power-on vs power-off and half-hour split colors.
     const {pixels} = await decode(
       await scheduleChart({hours: "06:00–09:00, 14:30–16:00", queue: "2.2", day: "2026-12-14"}, 0, size),
       size,
     );
-    const sample = (hour, minuteInHour) => {
-      const r = Math.floor(hour / 6), c = hour % 6;
-      const x = (84 + c * 64 + Math.floor((minuteInHour * 59) / 60)) * zoom;
-      const y = (58 + r * 80 + 12) * zoom;
+    const sample = minute => {
+      const angle = (minute * Math.PI) / 720;
+      const x = Math.floor((240 + 164 * Math.sin(angle)) * zoom);
+      const y = Math.floor((240 - 164 * Math.cos(angle)) * zoom);
       return pixels[y * stride + 1 + x];
     };
-    assert.equal(sample(0, 15), 1); // power on (mint green)
-    assert.equal(sample(6, 15), 2); // power off (red)
-    assert.equal(sample(14, 10), 1); // first half of 14:00 is power on
-    assert.equal(sample(14, 45), 2); // second half of 14:00 is power off
+    assert.equal(sample(30), 8);   // full-alpha power on (mint green)
+    assert.equal(sample(390), 16); // full-alpha power off (red)
+    assert.equal(sample(855), 8);  // 14:15 power on
+    assert.equal(sample(885), 16); // 14:45 power off
   });
 }
 

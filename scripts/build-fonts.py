@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""Generate anti-aliased bitmap font modules for chart.mjs (480w and 960w)."""
+"""Generate anti-aliased bitmap font modules for circular chart.mjs (480 and 960)."""
 import json
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 BOLD = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
-REGULAR = "/System/Library/Fonts/Supplemental/Arial.ttf"
 
 SPECS = [
-    (22, BOLD, "0123456789."),
-    (18, BOLD, "0123456789"),
-    (17, BOLD, "НічРанокДеьВр"),
-    (15, BOLD, "годхвбезсвітла"),
-    (13, BOLD, "0123456789–"),
+    (52, BOLD, "0123456789"),
+    (24, BOLD, "0123456789"),
+    (20, BOLD, "годхв"),
+    (17, BOLD, "0123456789"),
+    (16, BOLD, "0123456789.·"),
+    (14, BOLD, "БЕЗСВІТЛА"),
 ]
 
 
 def rasterize_glyph(font, char):
-    # Measure with baseline anchor so offsets align cleanly on one baseline.
     bbox = font.getbbox(char, anchor="ls")
     if not bbox:
         return [0, ["0"]]
