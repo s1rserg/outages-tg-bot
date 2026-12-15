@@ -166,8 +166,7 @@ function loadDial(size) {
     const major = hour % 6 === 0;
     const x = CENTER + LABEL_R * Math.sin(angle);
     const y = CENTER - LABEL_R * Math.cos(angle);
-    paintRuns(pixels, stride, zoom, x, y + (major ? 8.5 : 6), [[String(hour), major ? 24 : 17, 0.5]],
-      major ? RAMP_INK : RAMP_MUTED);
+    paintRuns(pixels, stride, zoom, x, y + (major ? 8.5 : 6), [[String(hour), major ? 24 : 17, 0.5]], RAMP_INK);
   }
 
   // Static inner hairline circle + precomputed progress-arc pixels (using 8-fold symmetry)
