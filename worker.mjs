@@ -60,6 +60,15 @@ export function parsePost(post) {
       schedules.push({id: post.id, scope: uman ? "uman" : "oblast", day, queue, hours,
         ...(allConsumers && day ? {appliesToUman: true} : {})});
     }
+    // A new schedule for all consumers lists only the queues with outages. Updates may
+    // instead drop queues whose outages have already passed, so they prove nothing.
+    const isNew = !/оновлен|коригув|змін|додатков/iu.test(heading);
+    if (allConsumers && day && isNew && schedules.some(row => row.appliesToUman)) {
+      for (const queue of queues) {
+        const mentioned = new RegExp("(?<![\\d.])" + queue.replace(".", "\\.") + "(?![\\d.])", "u").test(text);
+        if (!mentioned) schedules.push({id: post.id, scope: "oblast", day, queue, hours: "", appliesToUman: true});
+      }
+    }
   }
   return schedules;
 }
